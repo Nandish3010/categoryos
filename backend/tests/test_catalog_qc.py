@@ -494,12 +494,14 @@ def test_label_images_are_served_only_from_the_manifest(client):
     assert client.get("/api/ops/catalog/labels/manifest.json").status_code == 404
 
 
-def test_inject_endpoint_shows_a_blocked_fix_and_it_cannot_be_approved(client):
+def test_inject_endpoint_shows_a_blocked_fix_without_changing_the_real_one(client):
     out = client.get("/api/ops/catalog?inject=1").json()
     blocked = [f for f in out["fixes"].values() if f["decision"] == "blocked"]
     assert len(blocked) == 1 and out["summary"]["fixes_blocked"] == 1
     r = client.post(f"/api/ops/catalog/fixes/{blocked[0]['id']}/approve", json={})
-    assert r.status_code == 409 and r.json()["code"] == "catalog_fix_unverified"
+    clean = client.get("/api/ops/catalog").json()["fixes"][blocked[0]["id"]]
+    assert r.status_code == 200 and clean["status"] == "ready"  # display only: the decision applies to the clean fix
+    assert [c["after"] for c in r.json()["update"]["changes"]] == [c["after"] for c in clean["changes"]]
 
 
 def test_ops_reset_clears_the_catalog_outbox(client):

@@ -459,7 +459,8 @@ def _weighted(lines: list[tuple[float, float]]) -> float:
 
 
 def evaluate(
-    vendor_id: str, ex: PriceRequestExtraction, received: date, today: date, facts: VendorFacts | None = None, dfacts: tuple[deals.SkuFact, ...] | None = None
+    vendor_id: str, ex: PriceRequestExtraction, received: date, today: date, facts: VendorFacts | None = None, dfacts: tuple[deals.SkuFact, ...] | None = None,
+    dropped: list[str] | None = None,
 ) -> Evaluation:
     pr = policy.get().price_requests
     facts = facts or vendor_facts(vendor_id)
@@ -520,6 +521,12 @@ def evaluate(
         if role and tier_rank(role) > tier_rank(tier.role):
             tier = next(t for t in tiers() if t.role == role)
             reasons.append(f"a '{d.replace('_', ' ')}' decision needs at least {tier.label}")
+    unchecked = [*(dropped or []), *(r.sku_code for r in results if r.status != "ok")]
+    if unchecked and len(tiers()) > 1:
+        floor = tiers()[1]
+        if tier_rank(floor.role) > tier_rank(tier.role):
+            tier = floor
+        reasons.append(f"{', '.join(unchecked)} could not be checked: needs at least {floor.label}")
     approval = Approval(pct=round(outcome, 2), asked_pct=round(asked, 2), tier=tier, asked_tier=tier_for(asked), reasons=reasons, matrix=tiers())
 
     # --- impact, justification, counter ---
@@ -681,7 +688,13 @@ def _why_line(out: LineResult, ceiling: float | None, justified: bool | None) ->
     if nm is None or tgt is None:
         return out.reasons[0] if out.reasons else ""
     if d == "accept":
-        head = f"margin stays {pct_text(nm)} vs {tgt:g}% target" if nm >= tgt else f"margin falls to {pct_text(nm)}, above the {flr:g}% floor (target {tgt:g}%)"
+        low = min(flr, out.current_margin_pct or flr)  # the floor is never above the margin we have today
+        if nm >= tgt:
+            head = f"margin stays {pct_text(nm)} vs {tgt:g}% target"
+        elif nm >= low - EPS:
+            head = f"margin falls to {pct_text(nm)}, above the {flr:g}% floor (target {tgt:g}%)"
+        else:
+            head = f"margin falls to {pct_text(nm)}; the {low:g}% floor is met only with the vendor's support (target {tgt:g}%)"
     elif d == "pass_through":
         gap = "" if out.gap_if_passed_pct is None else f", {pct_text(out.gap_if_passed_pct)} vs competitors"
         head = f"absorbing leaves margin at {pct_text(nm)} vs {tgt:g}% target; pass on {pct_text(out.retail_rise_pct or 0.0)}{gap}"
@@ -713,7 +726,10 @@ def _decide(
             if e.margin(p) < e.defend - EPS and pr.pass_through.prefer_when_below_target and e.pass_ok(p) and e.rise(p) > EPS:
                 why.append(f"Absorbing leaves the margin at {e.margin(p) * 100:.1f}%, under the {e.defend * 100:.1f}% we defend; passing on {pct_text(e.rise(p) * 100)} is within the playbook's gap and volume rules.")
                 return "pass_through", None, None, None, why
-            why.append(f"The new margin {e.margin(p) * 100:.1f}% stays at or above the {e.floor_eff * 100:.1f}% floor: accept.")
+            if p > lim_plain + EPS:
+                why.append(f"The new margin {e.margin(p) * 100:.1f}% is below the {e.floor_eff * 100:.1f}% floor on its own; the floor is met only with the vendor's support: accept.")
+            else:
+                why.append(f"The new margin {e.margin(p) * 100:.1f}% stays at or above the {e.floor_eff * 100:.1f}% floor: accept.")
             return "accept", None, None, None, why
         if e.pass_ok(p):
             why.append(f"We cannot absorb {pct_text(p)} (the margin would fall below {e.floor_eff * 100:.1f}%), but passing it on puts us {pct_text(gap * 100) if gap is not None else 'level'} above competitors and loses {pct_text(-e.volume(p) * 100)} of units: pass it on.")

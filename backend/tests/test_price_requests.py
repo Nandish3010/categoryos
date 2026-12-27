@@ -77,7 +77,7 @@ def test_a_verbatim_quote_with_the_number_verifies_and_comma_joined_csv_cells_ar
     req = pa.get_request("PR-001")
     row = next(r for r in req.price_list.splitlines() if r.startswith("GW-03"))
     assert pa.check_claim(mk_claim(req, row, 135.2), req).status == "verified"
-    assert pa.check_claim(mk_claim(req, row, 130.0), req).status == "verified"  # old cost cell: "130" next to "135.20" in a CSV row
+    assert pa.check_claim(mk_claim(req, row, 130.0, "price_req_old_cost"), req).status == "verified"  # old cost cell: "130" next to "135.20" in a CSV row
     quoted = next(r for r in req.price_list.splitlines() if r.startswith("GW-01"))  # '..., 250 ml,Rs. 190,197.60,...'
     assert pa.check_claim(mk_claim(req, quoted, 197.6), req).status == "verified"
 

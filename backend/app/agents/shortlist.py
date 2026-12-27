@@ -3,7 +3,7 @@ levers, and the verdict table mirrored on the `shortlist` stage."""
 
 from typing import Any
 
-from app.metrics import apply_levers, build_base
+from app.metrics import _allocate, apply_levers, build_base
 from app.schemas import LeverResponse, SkuMetrics, StageResult
 
 
@@ -23,6 +23,13 @@ def effective_verdicts(research: StageResult, lever: LeverResponse) -> dict[str,
 def shortlisted(lever: LeverResponse, verdicts: dict[str, str], *, only: str | None = None) -> list[SkuMetrics]:
     wanted = {only} if only else {"list", "negotiate"}
     return [s for s in lever.skus if verdicts.get(s.code) in wanted]
+
+
+def allocate(skus: list[SkuMetrics], moq: int) -> list[SkuMetrics]:
+    """``moq`` split over exactly these SKUs (after human overrides), by estimated monthly units, as the engine does."""
+    costed = [s for s in skus if s.cost is not None]
+    units = dict(zip((s.code for s in costed), _allocate(moq, [s.est_monthly_units for s in costed])))
+    return [s.model_copy(update={"alloc_units": units.get(s.code, 0)}) for s in skus]
 
 
 def verdict_table(lever: LeverResponse, verdicts: dict[str, str]) -> list[dict[str, Any]]:

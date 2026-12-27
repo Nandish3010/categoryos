@@ -236,6 +236,8 @@ def test_tracker_orders_by_risk_then_lateness():
         ("in 3 days", date(2026, 10, 29)),
         ("approx 5-6 working days from today", date(2026, 11, 3)),  # later end of the range, weekends skipped
         ("delivery 12/11", date(2026, 11, 12)),
+        ("Dispatch 28 Oct, team is on it 24/7", date(2026, 10, 28)),
+        ("delivery 24/7", date(2027, 7, 24)),  # after a date word it is still a date
         ("Dispatch will be done next week", None),
         ("will be sent shortly, will revert", None),
     ],

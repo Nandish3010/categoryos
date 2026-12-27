@@ -63,15 +63,14 @@ def _pending(draft_id: str) -> dict[str, Any]:
 
 def approve(draft_id: str, body: str | None = None, note: str | None = None) -> dict[str, Any]:
     draft = _pending(draft_id)
+    edit: dict[str, Any] = {}
     if body is not None and body != draft["body"]:
-        draft["body"], draft["edited"] = body, True
         known = [f["shown"] for f in draft["figures"]]
-        draft["warnings"] = [f"number without a claim: {n}" for n in unclaimed_numbers(body, known)]
-    blocked = _blocked(draft, draft["body"])
-    draft["blocked_by"] = blocked
-    if blocked:
+        edit = {"body": body, "edited": True, "warnings": [f"number without a claim: {n}" for n in unclaimed_numbers(body, known)]}
+    blocked = _blocked(draft, edit.get("body", draft["body"]))
+    if blocked:  # a refused edit is not saved: the queued draft stays as it was
         raise DraftBlocked(cause=f"The message still contains {', '.join(blocked)}, which failed verification")
-    draft.update(status="sent_simulated", decided_at=_now(), note=note)
+    draft.update(edit, blocked_by=blocked, status="sent_simulated", decided_at=_now(), note=note)
     return draft
 
 

@@ -56,7 +56,7 @@ def _action(action_id: str) -> dict[str, Any]:
     return found
 
 
-@router.post("/actions/{action_id}/approve")
+@router.post("/actions/{action_id}/approve", dependencies=[Depends(require_key_if_live)])
 async def approve_action(action_id: str, body: DecideBody | None = None) -> dict[str, Any]:
     await _result(False)  # the vendor drafts exist once the sweep has run
     return outbox.approve(_action(action_id), body.note if body else None)

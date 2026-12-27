@@ -9,6 +9,7 @@ from fastapi import Depends, FastAPI, File, Form, Header, Query, Request, Upload
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app import (
     copilot,
@@ -32,6 +33,7 @@ from app.data_loader import check_vendor, doc_path, load_application
 from app.errors import (
     AssetNotFound,
     CategoryOSError,
+    ChunkTooLarge,
     DemoKeyRequired,
     LeverOutOfRange,
 )
@@ -89,11 +91,62 @@ app.include_router(price_watch_router)  # Run: competitor price monitor
 app.include_router(inventory_health_router)  # Run: weekly inventory health review
 app.include_router(rules_router)  # Playbook: rules written as prompts, roles, change log
 
+MAX_UPLOAD_BODY = 40 * 1024 * 1024  # sheet + application + documents + multipart overhead
+MAX_BODY = 1024 * 1024  # every other route takes small JSON (the largest is a price request: two 60,000 character texts)
+
+
+class BodyLimitMiddleware:
+    """413 once a request body passes its path's cap. Counts the bytes received, so it holds without a Content-Length."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope["path"]
+        if path == "/api/uploads":
+            cap, error = MAX_UPLOAD_BODY, uploads.UploadTooLarge("The upload is too large", fix="Send a smaller sheet and fewer or smaller documents")
+        elif path.startswith("/api/vendors/") and path.endswith("/call/chunks"):
+            cap, error = settings.call_chunk_max_bytes + 64 * 1024, ChunkTooLarge()  # plus the multipart overhead
+        else:
+            cap, error = MAX_BODY, uploads.UploadTooLarge("The request body is too large", fix="Send a smaller request")
+        reject = JSONResponse(status_code=error.status, content=error.to_dict())
+        length = dict(scope["headers"]).get(b"content-length", b"")
+        if length.isdigit() and int(length) > cap:
+            await reject(scope, receive, send)
+            return
+        seen, over = 0, False
+
+        async def counted() -> Message:
+            nonlocal seen, over
+            message = await receive()
+            if message["type"] == "http.request":
+                seen += len(message.get("body", b""))
+                if seen > cap:
+                    over = True
+                    await reject(scope, receive, send)
+                    return {"type": "http.disconnect"}  # the app stops reading
+            return message
+
+        async def guarded(message: Message) -> None:
+            if not over:  # the 413 is already sent: drop whatever the app answers
+                await send(message)
+
+        try:
+            await self.app(scope, counted, guarded)
+        except Exception:
+            if not over:
+                raise
+
+
 origins = ["http://localhost:3000"]
 if settings.frontend_origin:
     origins.append(settings.frontend_origin)
 
 app.add_middleware(sandbox.SandboxScopeMiddleware)
+app.add_middleware(BodyLimitMiddleware)  # inside CORS, so the browser can read the 413
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
@@ -261,11 +314,10 @@ async def get_doc(vendor_id: str, file: str) -> FileResponse:
 # ---------- runs ----------
 
 
-async def require_demo_key_if_live(
-    request: Request, vendor_id: str | None = None, x_demo_key: str | None = Header(default=None)
-) -> None:
+async def require_demo_key_if_live(request: Request, x_demo_key: str | None = Header(default=None)) -> None:
     """Routes that can spend model credits need the demo key only when some stage would run live. A sandbox vendor never
     needs it: without a key (or once its IP budget is spent) it is run rules-only instead."""
+    vendor_id = request.path_params.get("vendor_id")  # path only: a ?vendor_id= must not switch the key off
     if registry.is_sandbox_id(vendor_id):
         sandbox.authorize_run(request, vendor_id or "", x_demo_key)
         return
@@ -273,9 +325,16 @@ async def require_demo_key_if_live(
         await require_demo_key(request, x_demo_key)
 
 
+def limit_anonymous(request: Request, x_demo_key: str | None) -> None:
+    """Per-address rate limit for callers without the demo key (keyed ones are limited by require_demo_key)."""
+    if not sandbox.demo_key_ok(x_demo_key):
+        check_rate(sandbox.client_ip(request))
+
+
 @app.post("/api/vendors/{vendor_id}/runs", status_code=202, dependencies=[Depends(require_demo_key_if_live)])
-async def start_run(vendor_id: str) -> dict[str, str]:
+async def start_run(vendor_id: str, request: Request, x_demo_key: str | None = Header(default=None)) -> dict[str, str]:
     check_vendor(vendor_id)
+    limit_anonymous(request, x_demo_key)
     return {"run_id": await runner.create_run(vendor_id)}
 
 
@@ -346,7 +405,10 @@ async def run_events(run_id: str, last_event_id: str | None = Header(default=Non
 
 
 @app.post("/api/runs/{run_id}/stages/{stage}/approve")
-async def approve_stage(run_id: str, stage: str, body: ApproveBody) -> StageResult:
+async def approve_stage(run_id: str, stage: str, body: ApproveBody, request: Request, x_demo_key: str | None = Header(default=None)) -> StageResult:
+    run = await runner.require_run(run_id)
+    if any_live() and not registry.is_sandbox_id(run["vendor_id"]):  # an approval starts the next, paid, phase
+        await require_demo_key(request, x_demo_key)
     return await runner.approve(run_id, runner.check_stage(stage), body.metrics_hash)
 
 
@@ -392,12 +454,11 @@ async def start_call(vendor_id: str, body: StartCallBody, request: Request, x_de
     microphone chunks and needs the demo key (and live mode), or, when PUBLIC_LIVE_FEATURES lists `copilot`, the public
     live budget. Once that is used up a public caller gets 429 public_budget_exhausted and falls back to Simulate."""
     check_vendor(vendor_id)
+    limit_anonymous(request, x_demo_key)
     public_ip = ""
     if body.mode == "live":
         if public_live.enabled("copilot") and not sandbox.demo_key_ok(x_demo_key):
-            ip = sandbox.client_ip(request)
-            check_rate(ip)
-            public_ip = sandbox.ip_key(ip)
+            public_ip = sandbox.ip_key(sandbox.client_ip(request))
             public_live.check(public_ip)
         else:
             await require_demo_key(request, x_demo_key)
@@ -505,9 +566,6 @@ async def admin_reset() -> dict[str, bool]:
 
 # ---------- bring your own vendor ----------
 
-MAX_UPLOAD_BODY = 40 * 1024 * 1024  # sheet + application + documents + multipart overhead; refused before parsing
-
-
 @app.get("/api/uploads/options")
 async def upload_options(request: Request, x_demo_key: str | None = Header(default=None)) -> dict[str, Any]:
     return sandbox.options(sandbox.demo_key_ok(x_demo_key), sandbox.client_ip(request))
@@ -550,9 +608,6 @@ async def create_upload(
 ) -> dict[str, Any]:
     """Create a sandbox vendor from an uploaded SKU sheet (or a bundled sample). Free: the engine runs without models;
     model stages run only when allowed (see sandbox.decide_llm_mode)."""
-    length = request.headers.get("content-length")
-    if length and length.isdigit() and int(length) > MAX_UPLOAD_BODY:
-        raise uploads.UploadTooLarge("The upload is too large", fix="Send a smaller sheet and fewer or smaller documents")
     if sample and sheet is not None:
         raise uploads.UploadError("Send either a sample or a sheet, not both")
     sheet_bytes = await _read_capped(sheet, settings.upload_max_sheet_bytes, "sheet") if sheet is not None else None
@@ -633,7 +688,8 @@ async def list_price_requests() -> dict[str, Any]:
 
 
 @app.post("/api/price-requests", status_code=201, dependencies=[Depends(require_demo_key_if_live)])
-async def submit_price_request(body: PriceRequestBody) -> dict[str, Any]:
+async def submit_price_request(body: PriceRequestBody, request: Request, x_demo_key: str | None = Header(default=None)) -> dict[str, Any]:
+    limit_anonymous(request, x_demo_key)
     req = price_requests.submit(body.vendor_id, body.email, body.price_list, body.sender, body.subject, body.received_at)
     return price_requests.request_row(req)
 

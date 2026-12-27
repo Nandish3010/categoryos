@@ -112,7 +112,7 @@ def build_po(vendor_id: str, offset: float, moq: int, skus: list[SkuMetrics], te
         "timeline": po_timeline(today),
         "status": "raised",
     }
-    key = f"{vendor_id}?offset={offset:g}&moq={moq}&skus={','.join(line['code'] for line in lines)}"
+    key = f"{vendor_id}?offset={offset:g}&moq={moq}&skus={','.join(s.code for s in skus)}"
     ref = SourceRef(file=f"vendors/{vendor_id}/application.json", key=key, column="proposed_terms.moq_units")
     claims = [
         Claim(id=f"{vendor_id}:po_total", text=f"PO subtotal for {vendor_id} is {fmt_inr(subtotal)} before GST", value=subtotal, metric="po_total", unit="inr", source_ref=ref, origin="engine"),
@@ -178,7 +178,7 @@ async def run(ctx: RunContext, research: StageResult, negotiate: StageResult | N
     moq = int(terms["moq"]["value"]) if terms["moq"]["source"] == "negotiation" else approved_moq
     po_lever = lever if moq == approved_moq else apply_levers(build_base(vendor_id), lever.target_margin_pct_offset, moq)
     codes = {s.code for s in skus}
-    po_skus = [s for s in po_lever.skus if s.code in codes]
+    po_skus = sl.allocate([s for s in po_lever.skus if s.code in codes], moq)
 
     po, po_claims = build_po(vendor_id, lever.target_margin_pct_offset, moq, po_skus, terms, ctx.today)
     po["moq_source"] = terms["moq"]["source"]

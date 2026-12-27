@@ -12,6 +12,7 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from app import deals, docparse, policy, registry
+from app.agents.shortlist import allocate
 from app.constants import ALLOWED_VENDORS, VENDOR_ID_PATTERN
 from app.data_loader import doc_files, load_application, load_sheet, load_transcript
 from app.errors import CategoryOSError
@@ -131,7 +132,8 @@ def _recompute_engine(claim: Claim) -> float:
         lever = apply_levers(build_base(vendor), float(params.get("offset", 0)), moq)
         if claim.metric in {"po_total", "po_grand_total"}:
             codes = [c for c in params.get("skus", "").split(",") if c]
-            items = [(s.category, s.alloc_units * (s.cost or 0.0)) for s in lever.skus if s.code in codes]
+            chosen = allocate([s for s in lever.skus if s.code in codes], lever.summary.moq)
+            items = [(s.category, s.alloc_units * (s.cost or 0.0)) for s in chosen]
             subtotal = round(sum(a for _, a in items), 2)
             return subtotal if claim.metric == "po_total" else round(subtotal + policy.gst_total(items), 2)
         return lever.summary.capital_at_risk_inr
@@ -185,13 +187,21 @@ _WORD_TENS = {w: 10 * i for i, w in enumerate(["x", "x", "twenty", "thirty", "fo
 _NUM_TOKEN = re.compile(r"\d[\d,]*(?:\.\d+)?|[a-z]+(?:-[a-z]+)?", re.IGNORECASE)
 
 
+_SPACED_TENS = re.compile(rf"\b({'|'.join(_WORD_TENS)})\s+(?=(?:{'|'.join(list(_WORD_ONES)[1:10])})\b)", re.IGNORECASE)
+_SCALES = {"k": 1e3, "lakh": 1e5, "lakhs": 1e5, "lac": 1e5, "lacs": 1e5, "crore": 1e7, "crores": 1e7}
+_SCALE_AFTER = re.compile(r"(?:k|\s*(?:lakhs?|lacs?|crores?))\b", re.IGNORECASE)
+
+
 def numbers_in(text: str) -> list[float]:
-    """Numbers stated in a quote: digits (commas allowed) and spelled-out 0-99 ('Twenty-one')."""
+    """Numbers stated in a quote: digits (commas, 'k', 'lakh', 'crore' allowed) and spelled-out 0-99 ('Forty five')."""
     out: list[float] = []
-    for tok in _NUM_TOKEN.findall(text):
+    text = _SPACED_TENS.sub(r"\1-", text)
+    for match in _NUM_TOKEN.finditer(text):
+        tok = match.group()
         low = tok.lower()
         if tok[0].isdigit():
-            out.append(float(tok.replace(",", "")))
+            scale = _SCALE_AFTER.match(text, match.end())
+            out.append(round(float(tok.replace(",", "")) * (_SCALES[scale.group().strip().lower()] if scale else 1), 6))
         elif low in _WORD_ONES:
             out.append(float(_WORD_ONES[low]))
         elif low in _WORD_TENS:
@@ -247,8 +257,7 @@ def _segments(text: str) -> list[str]:
 def _is_claimed(claim: Claim, n: float) -> bool:
     """Is the stated number ``n`` the claimed one (percentages are claimed as fractions, stated as percent)?"""
     value = claim.value * 100 if claim.unit == "pct" else claim.value
-    tol = policy.tol("pct") * 100 if claim.unit == "pct" else policy.tol(claim.unit)
-    return abs(n - value) <= max(tol, 1e-9)
+    return abs(n - value) <= _SAME_READ
 
 
 def _states(claim: Claim, text: str) -> bool:

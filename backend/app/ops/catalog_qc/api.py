@@ -25,7 +25,6 @@ _lock = asyncio.Lock()
 
 def reset() -> None:
     _cache.clear()
-    _cache_inject.clear()
     outbox.reset()
 
 
@@ -47,18 +46,12 @@ def _fix(result: dict[str, Any], fix_id: str) -> dict[str, Any]:
 
 @router.get("", dependencies=[Depends(require_key_if_live)])
 async def get_queue(inject: int = Query(0, ge=0, le=1)) -> dict[str, Any]:
-    result = await _result(bool(inject))
-    _cache_inject.clear()
-    if inject:  # fixes of an injected run are not the cached ones: decide against this run's own
-        _cache_inject.update(result["fixes"])
-    return build_view(result)
-
-
-_cache_inject: dict[str, dict[str, Any]] = {}
+    # an injected run is display only: decisions always apply to the clean, cached fixes
+    return build_view(await _result(bool(inject)))
 
 
 async def _fixes() -> dict[str, dict[str, Any]]:
-    return {**(await _result(False))["fixes"], **_cache_inject}
+    return (await _result(False))["fixes"]
 
 
 @router.get("/outbox")
@@ -67,7 +60,7 @@ async def get_outbox() -> dict[str, Any]:
     return {"simulated": True, "updates": ups, "count": len(ups)}
 
 
-@router.post("/fixes/{fix_id}/approve")
+@router.post("/fixes/{fix_id}/approve", dependencies=[Depends(require_key_if_live)])
 async def approve_fix(fix_id: str, body: SelectBody | None = None) -> dict[str, Any]:
     fixes = await _fixes()
     if fix_id not in fixes:
@@ -76,7 +69,7 @@ async def approve_fix(fix_id: str, body: SelectBody | None = None) -> dict[str, 
     return {"simulated": True, "fix_id": fix_id, "status": "approved", "update": update}
 
 
-@router.post("/fixes/{fix_id}/reject")
+@router.post("/fixes/{fix_id}/reject", dependencies=[Depends(require_key_if_live)])
 async def reject_fix(fix_id: str, body: SelectBody | None = None) -> dict[str, Any]:
     fixes = await _fixes()
     if fix_id not in fixes:
@@ -85,12 +78,12 @@ async def reject_fix(fix_id: str, body: SelectBody | None = None) -> dict[str, A
     return {"fix_id": fix_id, "status": "rejected"}
 
 
-@router.post("/bulk-approve")
+@router.post("/bulk-approve", dependencies=[Depends(require_key_if_live)])
 async def bulk_approve(body: SelectBody) -> dict[str, Any]:
     return outbox.bulk_approve(await _fixes(), body.fix_ids, body.note)
 
 
-@router.post("/bulk-reject")
+@router.post("/bulk-reject", dependencies=[Depends(require_key_if_live)])
 async def bulk_reject(body: SelectBody) -> dict[str, Any]:
     return outbox.bulk_reject(await _fixes(), body.fix_ids, body.note)
 

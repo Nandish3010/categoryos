@@ -13,8 +13,15 @@ const STATUS: Record<Draft["status"], { label: string; tone: "warn" | "ok" | "ne
   rejected: { label: "Rejected", tone: "neutral" },
 };
 
+type Props = { draft: Draft; onChange?: (d: Draft) => void };
+
 /** A drafted vendor message. Approving marks it sent in the simulator: nothing leaves the app. */
-export function DraftCard({ draft, onChange }: { draft: Draft; onChange?: (d: Draft) => void }) {
+export function DraftCard(props: Props) {
+  // Remount when the server's copy changes, so a refetched draft with the same id is not shown stale.
+  return <Card key={JSON.stringify(props.draft)} {...props} />;
+}
+
+function Card({ draft, onChange }: Props) {
   const [body, setBody] = useState(draft.body);
   const [current, setCurrent] = useState(draft);
   const [busy, setBusy] = useState(false);

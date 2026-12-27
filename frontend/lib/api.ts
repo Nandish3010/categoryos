@@ -219,10 +219,9 @@ export async function request<T>(
   const { signal } = opts;
   const headers: Record<string, string> = { ...(path.startsWith("/api/policy") ? identityHeaders() : {}), ...opts.headers };
   if (opts.body !== undefined) headers["Content-Type"] = "application/json";
-  if (method !== "GET") {
-    const key = getDemoKey();
-    if (key) headers["X-Demo-Key"] = key;
-  }
+  // Reads too: live mode guards some GETs.
+  const key = getDemoKey();
+  if (key) headers["X-Demo-Key"] = key;
   let res: Response;
   try {
     res = await fetch(`${BACKEND_URL}${path}`, {
@@ -310,10 +309,7 @@ export type UploadOptions = {
   public_live?: PublicLiveStatus;
 };
 
-export const fetchUploadOptions = (signal?: AbortSignal) => {
-  const key = getDemoKey();
-  return request<UploadOptions>("GET", "/api/uploads/options", { signal, headers: key ? { "X-Demo-Key": key } : undefined });
-};
+export const fetchUploadOptions = (signal?: AbortSignal) => request<UploadOptions>("GET", "/api/uploads/options", { signal });
 
 /** multipart POST /api/uploads; the browser sets the boundary, so no Content-Type here. */
 export async function createUpload(form: FormData, signal?: AbortSignal): Promise<SandboxInfo> {
