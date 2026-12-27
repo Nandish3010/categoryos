@@ -9,6 +9,7 @@ _MON = r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*"
 _DAY_MON = re.compile(rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s*(?:of\s+)?{_MON}\b", re.IGNORECASE)
 _MON_DAY = re.compile(rf"\b{_MON}\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?\b", re.IGNORECASE)
 _SLASH = re.compile(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\b")
+_ROUND_THE_CLOCK = re.compile(r"(?<!\bby )(?<!\bon )(?<!\bbefore )(?<!\bdelivery )\b24/7(?![/\d])", re.IGNORECASE)  # "team is on it 24/7" is not 24 July
 _IN_DAYS = re.compile(r"\b(\d{1,2})(?:\s*(?:-|to)\s*(\d{1,2}))?\s*(working|business)?\s*days?\b", re.IGNORECASE)
 _WEEKDAYS = {"monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3, "thurs": 3, "friday": 4, "saturday": 5, "sunday": 6}
 _WEEKDAY = re.compile(r"\b(" + "|".join(_WEEKDAYS) + r")\b", re.IGNORECASE)
@@ -45,7 +46,7 @@ def resolve_eta(text: str, received: date) -> date | None:
         d = _year_for(_MONTHS[m.group(1)[:3].lower()], int(m.group(2)), received)
         if d:
             found.append(d)
-    for m in _SLASH.finditer(text):
+    for m in _SLASH.finditer(_ROUND_THE_CLOCK.sub("", text)):
         d = _year_for(int(m.group(2)), int(m.group(1)), received) if 1 <= int(m.group(2)) <= 12 else None
         if d:
             found.append(d)

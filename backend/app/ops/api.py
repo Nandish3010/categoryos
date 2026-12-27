@@ -111,7 +111,7 @@ async def reject_draft(draft_id: str, body: DecideBody | None = None) -> dict[st
     return outbox.reject(draft_id, (body or DecideBody()).note)
 
 
-@router.get("/impact")
+@router.get("/impact", dependencies=[Depends(require_key_if_live)])
 async def get_impact() -> dict[str, Any]:
     rev = await _get("review", False)
     pos = await _get("pos", False)

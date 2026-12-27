@@ -63,13 +63,13 @@ async def get_event(event_id: str, inject: int = Query(0, ge=0, le=1)) -> dict[s
     return _with_state(await _result(event_id, bool(inject)))
 
 
-@router.post("/{event_id}/approve")
+@router.post("/{event_id}/approve", dependencies=[Depends(require_key_if_live)])
 async def approve_plan(event_id: str, body: PlanDecideBody | None = None) -> dict[str, Any]:
     result = await _result(event_id, False)
     return outbox.approve(result, body.sku_codes if body else None, body.note if body else None)
 
 
-@router.post("/{event_id}/reject")
+@router.post("/{event_id}/reject", dependencies=[Depends(require_key_if_live)])
 async def reject_plan(event_id: str, body: PlanDecideBody | None = None) -> dict[str, Any]:
     result = await _result(event_id, False)
     return outbox.reject(result, body.note if body else None)

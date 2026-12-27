@@ -81,5 +81,5 @@ class PoDraftsFinal(BaseModel):
 
 
 class DecideBody(BaseModel):
-    body: str | None = None  # an edited message; checked again for unclaimed numbers
+    body: str | None = Field(default=None, max_length=10_000)  # an edited message; checked again for unclaimed numbers
     note: str | None = None

@@ -157,6 +157,12 @@ describe("DraftCard", () => {
     await waitFor(() => expect(screen.getByText("This draft was already decided")).toBeInTheDocument());
   });
 
+  it("shows a refetched draft that has the same id", () => {
+    const { rerender } = render(<DraftCard draft={draft({ body: "Old 45%" })} />);
+    rerender(<DraftCard draft={draft({ body: "New 54%" })} />);
+    expect(screen.getByLabelText("Message")).toHaveValue("New 54%");
+  });
+
   it("marks template drafts", () => {
     render(<DraftCard draft={draft({ source: "template" })} />);
     expect(screen.getByText("Template")).toBeInTheDocument();

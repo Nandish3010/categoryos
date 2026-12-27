@@ -402,7 +402,8 @@ export function PriceRequestsPage() {
   const [selected, setSelected] = useState<string | null>(null);
   const rows = inbox.data?.requests ?? [];
   const current = selected ?? rows[0]?.id ?? null;
-  const detail = useAsync((s) => fetchRequest(current ?? "", s), `pr-${current}`);
+  // No id yet: stay loading instead of requesting /api/price-requests/.
+  const detail = useAsync((s) => (current ? fetchRequest(current, s) : new Promise<never>(() => {})), `pr-${current}`);
   const [statuses, setStatuses] = useState<Record<string, PrStatus>>({});
   const shown: PrRow[] = rows.map((r) => ({ ...r, status: statuses[r.id]?.status ?? r.status }));
 

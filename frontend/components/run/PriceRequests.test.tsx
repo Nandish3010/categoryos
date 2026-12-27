@@ -116,6 +116,17 @@ describe("RequestDetail", () => {
 });
 
 describe("PriceRequestsPage", () => {
+  it("does not request a detail before there is an id", async () => {
+    const paths: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      paths.push(new URL(String(input)).pathname);
+      return json({ requests: [] });
+    }));
+    render(<PriceRequestsPage />);
+    await screen.findByRole("region", { name: "Request inbox" });
+    expect(paths).toEqual(["/api/price-requests"]);
+  });
+
   it("lists the inbox and opens the first request", async () => {
     stub({
       "GET /api/price-requests": () => json(fixtures.inbox),

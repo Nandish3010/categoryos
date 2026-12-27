@@ -165,6 +165,16 @@ def _make_client(provider: str) -> Any:
     return openai.AsyncOpenAI(base_url=base, api_key=_api_key(provider), timeout=settings.llm_timeout_s, max_retries=0)
 
 
+def _default_model(provider: str) -> str:
+    return settings.baseten_model if provider == "baseten" else settings.model_text
+
+
+def _estimate(model: str | None, provider: str, messages: list[dict[str, Any]], max_tokens: int) -> float:
+    """What one call is assumed to cost until it reports its usage: about 4 characters a token, a full reply."""
+    tokens = min(len(json.dumps(messages, default=str)) // 4, 50_000)  # capped: inline images are not text tokens
+    return ledger.price(model or _default_model(provider), {"input_tokens": tokens, "output_tokens": max_tokens})
+
+
 def _status(exc: Exception) -> int | None:
     return getattr(exc, "status_code", None)
 
@@ -272,8 +282,7 @@ async def _live(
         raise MissingKey(
             cause="BASETEN_API_KEY is empty" if provider == "baseten" else "MODEL_API_KEY is empty",
         )
-    ledger.check_budget()
-    model = model or (settings.baseten_model if provider == "baseten" else settings.model_text)
+    model = model or _default_model(provider)
     msgs = [dict(m) for m in messages]
     kwargs: dict[str, Any] = {"model": model, "messages": msgs, "max_tokens": max_tokens}
     if provider == "meta":
@@ -386,9 +395,10 @@ async def call(
             degraded = True
             result = _from_fixture(_load_fixture("mock", stage, task), schema, mode="replay", degraded=True, **shared)
     else:
-        content, parsed, used_model, meter = await _live(
-            stage, messages, model=model, schema=schema, provider=provider, effort=effort, max_tokens=max_tokens
-        )
+        with ledger.reserve(_estimate(model, provider, messages, max_tokens)):
+            content, parsed, used_model, meter = await _live(
+                stage, messages, model=model, schema=schema, provider=provider, effort=effort, max_tokens=max_tokens
+            )
         result = LlmResult(
             content=content,
             parsed=parsed,
@@ -554,8 +564,7 @@ async def _live_tools(
 ) -> tuple[str, dict[str, Any], BaseModel | None, list[dict[str, Any]], str, _Meter]:
     if not _api_key(provider):
         raise MissingKey(cause="BASETEN_API_KEY is empty" if provider == "baseten" else "MODEL_API_KEY is empty")
-    ledger.check_budget()
-    model = model or (settings.baseten_model if provider == "baseten" else settings.model_text)
+    model = model or _default_model(provider)
     msgs = [dict(m) for m in messages]
     if schema is not None:
         msgs.append({"role": "system", "content": _schema_instruction(schema)})
@@ -645,10 +654,11 @@ async def run_tools(
             golden, degraded = _load_fixture("mock", stage, task), True
         result = await _tools_from_fixture(golden, tools, schema, on_step, mode="replay", degraded=degraded, **shared)
     else:
-        content, final, parsed, steps, used_model, meter = await _live_tools(
-            stage, messages, tools, max_steps=max_steps, schema=schema, model=model, provider=provider,
-            effort=effort, max_tokens=max_tokens, on_step=on_step,
-        )
+        with ledger.reserve(_estimate(model, provider, messages, max_tokens)):
+            content, final, parsed, steps, used_model, meter = await _live_tools(
+                stage, messages, tools, max_steps=max_steps, schema=schema, model=model, provider=provider,
+                effort=effort, max_tokens=max_tokens, on_step=on_step,
+            )
         result = ToolRunResult(
             final=final,
             parsed=parsed,

@@ -87,23 +87,29 @@ function Transcript({ view }: { view: CallView }) {
   );
 }
 
-function PushToTalkBar({ onChunk, onLine, disabled }: { onChunk: (wav: Blob, s: Speaker) => void; onLine: (s: Speaker, text: string) => void; disabled: boolean }) {
+export function PushToTalkBar({ onChunk, onLine, disabled }: { onChunk: (wav: Blob, s: Speaker) => void; onLine: (s: Speaker, text: string) => void; disabled: boolean }) {
   const ptt = useRef<PushToTalk | null>(null);
   const [holding, setHolding] = useState<Speaker | null>(null);
   const [micError, setMicError] = useState<string | null>(null);
   const [line, setLine] = useState("");
   const [speaker, setSpeaker] = useState<Speaker>("buyer");
+  // Held in a ref: a new onChunk on each render must not close the mic mid-hold.
+  const onChunkRef = useRef(onChunk);
   useEffect(() => {
-    ptt.current = new PushToTalk((wav, s) => onChunk(wav, s));
-    const current = ptt.current;
+    onChunkRef.current = onChunk;
+  });
+  useEffect(() => {
+    const current = new PushToTalk((wav, s) => onChunkRef.current(wav, s));
+    ptt.current = current;
     return () => void current.close();
-  }, [onChunk]);
+  }, []);
   const down = async (s: Speaker) => {
     setMicError(null);
+    setHolding(s); // before the await, so a release during the permission prompt clears it
     try {
       await ptt.current?.start(s);
-      setHolding(s);
     } catch (e) {
+      setHolding(null);
       setMicError(e instanceof Error ? e.message : "The microphone could not be opened");
     }
   };
@@ -114,7 +120,7 @@ function PushToTalkBar({ onChunk, onLine, disabled }: { onChunk: (wav: Blob, s: 
   const btn = (s: Speaker, label: string) => (
     <button
       type="button"
-      disabled={disabled || !PushToTalk.supported()}
+      disabled={(disabled && holding !== s) || !PushToTalk.supported()}
       aria-pressed={holding === s}
       onPointerDown={() => void down(s)}
       onPointerUp={() => void up()}

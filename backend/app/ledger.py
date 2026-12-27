@@ -4,12 +4,14 @@ import json
 import logging
 import os
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from app import persist, scope
 from app.config import settings
-from app.errors import SpendCapExceeded
+from app.errors import PublicBudgetExhausted, SpendCapExceeded
 
 log = logging.getLogger("categoryos.ledger")
 
@@ -33,6 +35,9 @@ PER_IMAGE_USD = {"muse-image-1.0": 0.01, "sam-3.1": 2.50 / 1000}
 PER_HOUR_USD = {"muse-voice-transcribe-1.0": 0.18}
 
 _lock = threading.Lock()
+# Estimated cost of model calls in flight: "" counts against the global cap, "public" against the public budget,
+# "public:<ip>" / "sandbox:<ip>" against one address. In memory: one process serves the API.
+_held: dict[str, float] = {}
 
 
 def _empty() -> dict[str, Any]:
@@ -95,22 +100,53 @@ def record(model: str, usage: dict[str, float]) -> float:
     return cost
 
 
-def check_budget() -> None:
-    from app import public_live, sandbox_budget
+def _bucket() -> tuple[bool, str]:
+    """(public, ip_key) of the per-address budget the current context spends from; ip_key "" when there is none."""
+    from app import public_live
 
     sc = scope.current()
     pc = public_live.current()
     if sc is not None and sc.ip_key:
-        if sc.public:
-            public_live.check(sc.ip_key)
-        else:
-            sandbox_budget.check(sc.ip_key)
-    elif pc is not None:
-        public_live.check(pc.ip_key)
-    spent = total_usd()
+        return sc.public, sc.ip_key
+    return (True, pc.ip_key) if pc is not None else (False, "")
+
+
+def check_budget() -> None:
+    from app import public_live, sandbox_budget
+
+    public, ip = _bucket()
+    if ip and public:
+        public_live.check(ip)
+        if _held.get("public", 0.0) >= public_live.remaining_total() or _held.get(f"public:{ip}", 0.0) >= public_live.remaining_ip(ip):
+            raise PublicBudgetExhausted(cause="Calls already running use up what is left of the public live budget")
+    elif ip:
+        sandbox_budget.check(ip)
+        if _held.get(f"sandbox:{ip}", 0.0) >= sandbox_budget.remaining(ip):
+            raise SpendCapExceeded("Your free model budget for sandbox vendors is used up", cause="Calls already running use up what is left of it today")
+    spent = total_usd() + _held.get("", 0.0)
     if spent >= settings.max_spend_usd:
         raise SpendCapExceeded(
-            cause=f"Recorded spend ${spent:.2f} is at or above MAX_SPEND_USD (${settings.max_spend_usd:.2f})"
+            cause=f"Recorded and in-flight spend ${spent:.2f} is at or above MAX_SPEND_USD (${settings.max_spend_usd:.2f})"
         )
     if spent >= settings.warn_spend_usd:
         log.warning("spend $%.2f is at or above the warning threshold $%.2f", spent, settings.warn_spend_usd)
+
+
+@contextmanager
+def reserve(usd: float) -> Iterator[None]:
+    """check_budget, then hold ``usd`` until the call ends, so parallel calls cannot all pass the same check. The real
+    cost is added by record() as responses arrive; the hold is dropped on success and failure alike."""
+    check_budget()
+    public, ip = _bucket()
+    keys = [""]
+    if ip:
+        keys += ["public", f"public:{ip}"] if public else [f"sandbox:{ip}"]
+    for key in keys:
+        _held[key] = _held.get(key, 0.0) + usd
+    try:
+        yield
+    finally:
+        for key in keys:
+            _held[key] -= usd
+            if _held[key] <= 1e-12:
+                del _held[key]

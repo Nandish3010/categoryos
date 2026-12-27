@@ -1,7 +1,8 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { dealsFixture } from "../../test-utils/deals";
-import { LiveCall, NextAskCard } from "./LiveCall";
+import { PushToTalk } from "@/lib/recorder";
+import { LiveCall, NextAskCard, PushToTalkBar } from "./LiveCall";
 import { NegotiateView } from "./NegotiateView";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -59,6 +60,16 @@ function stubBackend(mode = "mock") {
   );
   return posts;
 }
+
+describe("PushToTalkBar", () => {
+  it("keeps the recorder open when re-rendered with a new onChunk", () => {
+    const close = vi.spyOn(PushToTalk.prototype, "close");
+    const { rerender } = render(<PushToTalkBar onChunk={() => {}} onLine={() => {}} disabled={false} />);
+    rerender(<PushToTalkBar onChunk={() => {}} onLine={() => {}} disabled />);
+    expect(close).not.toHaveBeenCalled();
+    close.mockRestore();
+  });
+});
 
 describe("LiveCall", () => {
   it("simulates a call: streams the transcript, fills the gap table, prices the offer and says what to ask next", async () => {

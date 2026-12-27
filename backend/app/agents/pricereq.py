@@ -42,6 +42,7 @@ from app.verify import numbers_in
 STAGE = "negotiate"
 ID_PATTERN = re.compile(r"^PR-(?:\d{3}|S\d{3})$")
 MAX_TEXT = 60_000
+MAX_SUBMITTED = 50
 _FRACTIONS = {"half": 50.0, "quarter": 25.0, "third": 100 / 3, "one-third": 100 / 3, "one-half": 50.0}
 _PERIOD_WORDS = {30: ("month", "monthly", "/mo"), 7: ("week", "weekly"), 90: ("quarter", "quarterly"), 365: ("year", "annual", "yearly"), 1: ("day", "daily")}
 TOL = 0.005  # exact reads: a cost must match the quote to the paisa
@@ -117,6 +118,8 @@ def submit(vendor_id: str, email: str, price_list: str, sender: str, subject: st
         when = date.fromisoformat(received) if received else _today()
     except ValueError as exc:
         raise PriceRequestInvalid("received must be an ISO date such as 2026-10-27") from exc
+    if len(_submitted) >= MAX_SUBMITTED:
+        raise PriceRequestInvalid(f"The inbox already holds {MAX_SUBMITTED} submitted requests")
     rid = f"PR-S{len(_submitted) + 1:03d}"
     req = Request(rid, vendor_id, when, sender.strip()[:200] or "vendor", subject.strip()[:200] or "Price revision", email, price_list, "price_list.txt", submitted=True)
     _submitted[rid] = req
@@ -186,19 +189,66 @@ def build_claims(req: Request, ex: PriceRequestExtraction) -> list[tuple[Claim, 
     return out
 
 
-_DIGITS = re.compile(r"\d[\d,]*(?:\.\d+)?")
+_SKU_CODE = re.compile(r"\b[A-Z]{1,5}-\d+\b")
+# numbers in a line quote that are never a cost: SKU codes, dates, percentages, pack sizes
+_NOT_COST = re.compile(
+    r"\b[A-Z]{1,5}-\d+\b|\b\d{4}-\d\d-\d\d\b|\b\d{1,2}[./]\d{1,2}[./]\d{2,4}\b"
+    r"|\b\d{1,2}(?:st|nd|rd|th)?[\s.-]*(?i:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b(?:[\s.,-]*\d{4}\b)?"
+    r"|\d+(?:\.\d+)?\s*(?:%|(?i:ml|gm?|kg|ltr|l|pcs?)\b)"
+)
+_OLD_CUE = re.compile(r"\b(?:was|from|old|earlier|current(?:ly)?|existing)\b[^\d]{0,12}$", re.IGNORECASE)
+_NEW_CUE = re.compile(r"\b(?:to|now|new|revised|becomes)\b[^\d]{0,12}$", re.IGNORECASE)
+
+
+def _cost_roles(quote: str) -> list[tuple[float, set[str]]]:
+    """Each price a line quote states, with the roles ('old', 'new') it can fill: by the cue word before it, else by order."""
+    text = _NOT_COST.sub(" ", quote)
+    found: list[tuple[float, str | None]] = []
+    end = 0
+    for m in re.finditer(r"\d[\d,]*(?:\.\d+)?(?:\s*(?:k|lakhs?)\b)?", text):
+        before = text[end : m.start()]
+        cue = "old" if _OLD_CUE.search(before) else "new" if _NEW_CUE.search(before) else None
+        found.extend((n, cue) for n in numbers_in(m.group()))
+        end = m.end()
+    out = []
+    for i, (n, cue) in enumerate(found):
+        others = {c for j, (_, c) in enumerate(found) if j != i and c}
+        if cue:
+            roles = {cue}
+        elif len(others) == 1:
+            roles = {"old", "new"} - others
+        else:
+            roles = ({"old"} if i < len(found) - 1 else set()) | ({"new"} if i else set())
+        out.append((n, roles))
+    return out
+
+
+def _is_csv(req: Request, file: str) -> bool:
+    text = req.text_for(file).strip()
+    return not file.endswith("email.txt") and bool(text) and "," in text.splitlines()[0]
+
+
+def _cells(quote: str) -> str:
+    """A CSV row with its separating commas blanked (commas inside a quoted cell stay)."""
+    return re.sub(r',(?=(?:[^"]*"[^"]*")*[^"]*$)', " ", quote)
 
 
 def _stated(quote: str, unit: str) -> list[float]:
-    """Numbers a quote states. A comma is a thousands separator in "1,500" but a cell separator in "118,122.72" (a CSV row), so
-    both readings of a comma-joined token are offered."""
+    """Numbers a quote states."""
     nums = numbers_in(quote)
-    for tok in _DIGITS.findall(quote):
-        if "," in tok:
-            nums.extend(float(piece) for piece in tok.split(",") if piece.strip("."))
     if unit == "pct":
         nums = [*nums, *(v for w, v in _FRACTIONS.items() if re.search(rf"\b{re.escape(w)}\b", quote, re.IGNORECASE))]
     return nums
+
+
+def _states_period(quote: str, days: int) -> bool:
+    """A period named by word ('per month', '/mo'); 'every 3 months' is not a month."""
+    text = re.sub(
+        r"\b([\w-]+)[\s-]+(?:month|week|quarter|year|day)s?\b",
+        lambda m: " " if m.group(1).lower() in ("other", "few", "couple") or any(n != 1 for n in numbers_in(m.group(1))) else m.group(),
+        quote.lower(),
+    )
+    return any(re.search(rf"(?<![\w-]){re.escape(w.lstrip('/'))}s?\b", text) for w in _PERIOD_WORDS.get(days, ()))
 
 
 def check_claim(claim: Claim, req: Request) -> Claim:
@@ -226,14 +276,27 @@ def check_claim(claim: Claim, req: Request) -> Claim:
         shown = ", ".join(f"{int(v)}" for v in found) or "none"
         return done("rejected", f"the quote states the date(s) {shown} (as YYYYMMDD); the claim says {int(claim.value)}", found[0] if found else None)
     if claim.metric == "price_req_period":
-        if any(abs(n - claim.value) <= TOL for n in numbers_in(quote)) or any(w in quote.lower() for w in _PERIOD_WORDS.get(int(claim.value), ())):
+        if any(abs(n - claim.value) <= TOL for n in numbers_in(quote)) or _states_period(quote, int(claim.value)):
             return done("verified", None, claim.value)
         return done("rejected", f"the quote does not state a period of {int(claim.value)} days (for example 'per month')")
     value = claim.value * 100 if claim.unit == "pct" else claim.value
-    stated = _stated(quote, claim.unit)
+    read = _cells(quote) if _is_csv(req, claim.source_ref.file) else quote
     tol = TOL if claim.unit == "inr" else 0.01 if claim.unit == "pct" else 0.0
-    if any(abs(n - value) <= max(tol, 1e-9) for n in stated):
-        return done("verified", None, claim.value)
+    if claim.metric in ("price_req_old_cost", "price_req_new_cost"):
+        code, role = claim.source_ref.key, claim.metric.split("_")[2]
+        named = [c for c in _SKU_CODE.findall(quote) if c.split("-")[0] == code.split("-")[0]]
+        if named and code not in named:
+            return done("rejected", f"the quote is about {', '.join(named)}, not {code}")
+        costs = _cost_roles(read)
+        stated = [n for n, _ in costs]
+        if any(abs(n - value) <= tol and role in roles for n, roles in costs):
+            return done("verified", None, claim.value)
+        if any(abs(n - value) <= tol for n in stated):
+            return done("rejected", f"the quote states {value:g}, but not as the {role} cost")
+    else:
+        stated = _stated(read, claim.unit)
+        if any(abs(n - value) <= max(tol, 1e-9) for n in stated):
+            return done("verified", None, claim.value)
     shown = ", ".join(f"{n:g}" for n in stated) or "none"
     return done("rejected", f"the quote states {shown}; the extraction says {value:g}", stated[0] / (100 if claim.unit == "pct" else 1) if stated else None)
 
@@ -273,6 +336,7 @@ _analyses: dict[str, Analysis] = {}
 _evals: dict[str, tuple[str, Evaluation]] = {}
 _replies: dict[str, dict[str, Any]] = {}
 _decisions: dict[str, dict[str, Any]] = {}
+_deciding: set[str] = set()  # requests with an approve/reject in flight
 
 
 def reset_state() -> None:
@@ -280,6 +344,7 @@ def reset_state() -> None:
     _evals.clear()
     _replies.clear()
     _decisions.clear()
+    _deciding.clear()
     _submitted.clear()
 
 
@@ -359,7 +424,8 @@ async def evaluate(req: Request) -> tuple[Analysis, Evaluation]:
     a = await analyse(req)
     if not a.extraction.lines:
         raise PriceRequestUnreadable(cause="; ".join(r["reasons"][0] for r in a.rejected[:3]) or "the model read no price lines")
-    ev = pricereq.evaluate(req.vendor_id, a.extraction, req.received, _today())
+    dropped = [r["id"] for r in a.rejected if r["kind"] == "line"]
+    ev = pricereq.evaluate(req.vendor_id, a.extraction, req.received, _today(), dropped=dropped)
     return a, ev
 
 
@@ -455,8 +521,16 @@ def status_row(request_id: str) -> dict[str, Any]:
 
 
 async def decide(req: Request, action: str, role: str, body: str | None, note: str | None) -> dict[str, Any]:
-    if status_row(req.id)["status"] != "pending":
+    if status_row(req.id)["status"] != "pending" or req.id in _deciding:
         raise PriceRequestDecided()
+    _deciding.add(req.id)  # claimed before the first await
+    try:
+        return await _decide(req, action, role, body, note)
+    finally:
+        _deciding.discard(req.id)
+
+
+async def _decide(req: Request, action: str, role: str, body: str | None, note: str | None) -> dict[str, Any]:
     _a, ev = await evaluate(req)
     needed = ev.approval.tier
     if pricereq.tier_rank(role) < pricereq.tier_rank(needed.role):

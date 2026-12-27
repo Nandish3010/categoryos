@@ -16,6 +16,7 @@ export class PushToTalk {
   private buffers: Float32Array[] = [];
   private timer: ReturnType<typeof setInterval> | null = null;
   private speaker: Speaker | null = null;
+  private hold = 0; // bumped on press and release, so a slow start() can tell it was let go
 
   constructor(
     private onChunk: ChunkHandler,
@@ -30,8 +31,11 @@ export class PushToTalk {
   async start(speaker: Speaker): Promise<void> {
     if (this.speaker) return;
     this.speaker = speaker;
+    const hold = ++this.hold;
     if (!this.ctx) {
-      this.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true } });
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true } });
+      if (hold !== this.hold) return stream.getTracks().forEach((t) => t.stop());
+      this.stream = stream;
       this.ctx = new AudioContext();
       this.source = this.ctx.createMediaStreamSource(this.stream);
       this.node = this.ctx.createScriptProcessor(4096, 1, 1);
@@ -42,6 +46,10 @@ export class PushToTalk {
       this.node.connect(this.ctx.destination);
     }
     if (this.ctx.state === "suspended") await this.ctx.resume();
+    if (hold !== this.hold) {
+      if (!this.speaker) await this.close(); // nobody else is holding: let the mic go
+      return;
+    }
     this.buffers = [];
     this.timer = setInterval(() => void this.flush(), this.chunkMs);
   }
@@ -49,6 +57,7 @@ export class PushToTalk {
   /** Stop recording for the held speaker and send what is left. */
   async stop(): Promise<void> {
     if (!this.speaker) return;
+    this.hold++;
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
     await this.flush();

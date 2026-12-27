@@ -52,6 +52,7 @@ class RunState:
 
 _states: dict[str, RunState] = {}
 _tasks: set[asyncio.Task] = set()
+_approving: set[tuple[str, str]] = set()  # (run_id, stage) with an approval in progress
 
 
 def _db(run_id: str) -> Any:
@@ -493,6 +494,17 @@ async def _replan_replay(state: RunState, offset: float, moq: int) -> StageResul
 
 
 async def approve(run_id: str, stage: str, metrics_hash: str) -> StageResult:
+    key = (run_id, stage)
+    if key in _approving:  # checked and claimed before the first await, so two requests cannot both spawn the next phase
+        raise StageNotReviewable(cause=f"an approval of {stage} is already in progress")
+    _approving.add(key)
+    try:
+        return await _approve(run_id, stage, metrics_hash)
+    finally:
+        _approving.discard(key)
+
+
+async def _approve(run_id: str, stage: str, metrics_hash: str) -> StageResult:
     result = await get_stage(run_id, stage)
     if result.status == "locked":
         raise StageLocked(cause=result.locked_reason or f"{stage} is locked")
